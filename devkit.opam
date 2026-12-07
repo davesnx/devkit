@@ -45,7 +45,7 @@ conflicts: [
   "opentelemetry" {< "0.92"}
 ]
 pin-depends: [
-  ["ache.dev" "git+https://github.com/davesnx/ache.git#35411e8a3ededb77015c6d992628f9a11f98a746"]
-  ["ache-lwt.dev" "git+https://github.com/davesnx/ache.git#35411e8a3ededb77015c6d992628f9a11f98a746"]
+  ["ache.dev" "git+https://github.com/davesnx/ache.git#3b04d958002dde6286ca288e0c8f817673ff9976"]
+  ["ache-lwt.dev" "git+https://github.com/davesnx/ache.git#3b04d958002dde6286ca288e0c8f817673ff9976"]
 ]
 available: arch != "arm32" & arch != "x86_32"

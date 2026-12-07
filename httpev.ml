@@ -1195,7 +1195,7 @@ let setup_fd_lwt fd config answer =
         Ache_lwt.Server.create_connection_handler ~config:ache_config ~idle_timeout:timeout ~head_timeout:timeout
           ~body_timeout:None ~write_timeout
           ~request_handler:(fun sockaddr reqd -> handle_request_ache server fd deadline sockaddr answer reqd)
-          ~error_handler:(ache_error_handler server) sockaddr fd
+          ~error_handler:(ache_error_handler server) fd sockaddr
       end [%lwt.finally
         Option.may Ache_lwt.Timeout.stop deadline;
         decr_active server;
