@@ -7,8 +7,11 @@ let generator_ran = ref false
 
 let answer _server (req : Httpev.request) =
   match req.meth, req.path with
-  | `GET, "/hello" -> Httpev.Answer.text "hello"
+  | (`GET | `HEAD), "/hello" -> Httpev.Answer.text "hello"
   | `GET, "/no_reply" -> Lwt.return `No_reply
+  | `GET, "/no_content" -> Lwt.return (`Body (`No_content, [], ""))
+  | `GET, "/custom" -> Lwt.return (`Body (`Custom "HTTP/1.1 299 Fine", [], "custom"))
+  | `GET, "/bad_header" -> Lwt.return (`Body (`Ok, [ "X-Bad", "a\r\nb" ], ""))
   | `HEAD, "/chunks" ->
     Lwt.return
       (`Chunks
@@ -136,6 +139,40 @@ let test_post _ =
   run @@ fun () ->
   let* r = exchange (post_echo "a=1&b=2") in
   assert_response ~status:200 ~body:"a=1&b=2|a=1" r;
+  Lwt.return_unit
+
+let test_post_over_max_request_size _ =
+  run @@ fun () ->
+  let body = String.init 1_000_000 (fun i -> Char.chr (97 + (i mod 26))) in
+  let* r = exchange (sprintf "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n%s" (String.length body) body) in
+  assert_response ~status:200 ~body:(body ^ "|a=-") r;
+  Lwt.return_unit
+
+let test_reply_status _ =
+  run @@ fun () ->
+  with_server @@ fun addr ->
+  with_connection addr @@ fun ic oc ->
+  let* () = send oc (get "/no_content") in
+  let* r = read_response ~head:true ic in
+  assert_response ~status:204 ~body:"" ~headers:[ "content-length", "" ] r;
+  let* () = send oc (get "/custom") in
+  let* r = read_response ic in
+  assert_response ~status:299 ~body:"custom" r;
+  let* () = send oc (get "/bad_header") in
+  let* r = read_response ic in
+  assert_response ~status:500 ~body:"" ~headers:[ "connection", "close" ] r;
+  Lwt.return_unit
+
+let test_head _ =
+  run @@ fun () ->
+  with_server @@ fun addr ->
+  with_connection addr @@ fun ic oc ->
+  let* () = send oc "HEAD /hello HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+  let* r = read_response ~head:true ic in
+  assert_response ~status:200 ~body:"" ~headers:[ "content-length", "5" ] r;
+  let* () = send oc (get "/hello") in
+  let* r = read_response ic in
+  assert_response ~status:200 ~body:"hello" r;
   Lwt.return_unit
 
 let test_chunked _ =
@@ -311,6 +348,9 @@ let () =
       >::: [
              "get" >:: test_get;
              "post" >:: test_post;
+             "post_over_max_request_size" >:: test_post_over_max_request_size;
+             "reply_status" >:: test_reply_status;
+             "head" >:: test_head;
              "chunked" >:: test_chunked;
              "keep_alive" >:: test_keep_alive;
              "malformed" >:: test_malformed;

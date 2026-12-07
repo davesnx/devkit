@@ -6,6 +6,8 @@ module Ev = Libevent
 
 open Prelude
 
+let buffer_size = 4096
+
 (* hide log *)
 module Hidden = struct let log = Log.from "httpev" end
 open Hidden
@@ -206,8 +208,8 @@ let acceptable_encoding headers =
     else Exn.fail "not acceptable : %S" str
   | None -> Identity
 
-let make_request_exn ~line1 ~headers ~body c =
-  match Pcre2.split ~rex:space line1 with
+let make_request_exn ~line1 ?(words=Pcre2.split ~rex:space line1) ~headers ~body c =
+  match words with
   | [meth;url;version] ->
     if url.[0] <> '/' then (* abs_path *)
       failed Url url;
@@ -649,6 +651,34 @@ let handle events fd k =
   in
   setup ()
 
+let handle_lwt ?(single=false) fd k =
+  match%lwt Exn_lwt.map Lwt_unix.accept fd with
+  | `Exn (Unix.Unix_error (Unix.EMFILE,_,_)) ->
+    let pause = 2. in
+    log #error "too many open files, disabling accept for %s" (Time.duration_str pause);
+    Lwt_unix.sleep pause
+  | `Exn (Lwt.Canceled as exn) -> log #info "canceling accept loop"; Lwt.reraise exn
+  | `Exn exn -> log #warn ~exn "accept"; Lwt.return_unit
+  | `Ok (fd,addr as peer) ->
+    let task =
+      begin
+        try%lwt
+        Unix.set_close_on_exec (Lwt_unix.unix_file_descr fd);
+        k peer
+        with exn -> log #warn ~exn "accepted (%s)" (Nix.show_addr addr); Lwt.return_unit
+      end [%lwt.finally
+        Lwt_unix.(Exn.suppress (shutdown fd) SHUTDOWN_ALL);
+        if Lwt_unix.state fd = Closed then Lwt.return_unit else Lwt_unix.close fd
+      ]
+    in
+    if single then
+      task
+    else
+    begin
+      Lwt.ignore_result task; (* "fork" processing *)
+      Lwt.return_unit
+    end
+
 end
 
 let check_hung_requests server =
@@ -927,8 +957,36 @@ let answer_forked ?debug srv req answer k =
 
 (** {2 Lwt support} *)
 
-let filter_reply_headers hdrs =
-  hdrs |> List.filter begin fun (k,v) ->
+let timeout tm thread =
+  let t = Ache_lwt.Timeout.create tm in
+  Ache_lwt.Timeout.set t;
+  let expired = let%lwt () = Ache_lwt.Timeout.expired t in Lwt.fail Lwt_unix.Timeout in
+  (Lwt.pick [ thread; expired ])[%lwt.finally Ache_lwt.Timeout.stop t; Lwt.return_unit]
+
+let ache_response ~close code (hdrs : (string * string) list) =
+  let (status,reason) =
+    match code with
+    | `Custom line -> Scanf.sscanf line "HTTP/%_d.%_d %d %[^\r\n]" (fun code reason -> Ache.Status.of_code code, Some reason)
+    | code -> Ache.Status.of_code (status_code code), None
+  in
+  let hdrs = if close then ("Connection", "close") :: hdrs else hdrs in
+  Ache.Response.create ?reason ~headers:(Ache.Headers.of_list hdrs) status
+
+let send_reply c reqd reply =
+  (* repack *)
+  let (code,hdrs,body) = match reply with
+  | `Body (code,hdrs,s) -> code, hdrs, `Body s
+  | `Chunks (code,hdrs,gen) -> code, hdrs, `Chunks gen
+  in
+  let hdrs = maybe_allow_cors c hdrs in
+  begin match c.req with
+  | Ready req ->
+    let size = match body with `Body s -> String.length s | `Chunks _ -> 0 in
+    if c.server.config.access_log_enabled then emit_accesslog !(c.server.config.access_log) code size req
+  | _ -> () (* this can happen when sending back error reply on malformed HTTP input *)
+  end;
+  (* filter headers *)
+  let hdrs = hdrs |> List.filter begin fun (k,v) ->
     let open Stre in
     let forbidden =
       (iequal k "content-length") || (* httpev will calculate *)
@@ -938,81 +996,41 @@ let filter_reply_headers hdrs =
     in
     not forbidden
   end
-
-let ache_status = function
-  | `Custom line ->
-    begin
-      try Scanf.sscanf line "HTTP/%_d.%_d %d %[^\r\n]" (fun code reason -> Ache.Status.of_code code, Some reason)
-      with _ ->
-        log #warn "bad custom status line %S" line;
-        `Internal_server_error, None
-    end
-  | #status_code as code -> Ache.Status.of_code (status_code code), None
-
-let ache_response ?(close=false) code (hdrs : (string * string) list) =
-  let status, reason = ache_status code in
-  let hdrs = if close then hdrs @ ["Connection", "close"] else hdrs in
-  Ache.Response.create ?reason ~headers:(Ache.Headers.of_list hdrs) status
-
-let respond_empty ?close reqd code = Ache.Request_descriptor.respond_with_string reqd (ache_response ?close code []) ""
-
-exception Drop_connection
-
-let drop_connection reqd = Ache.Request_descriptor.report_exn reqd Drop_connection
-
-let flush_writer writer =
-  let (p,u) = Lwt.wait () in
-  Ache.Body.Writer.flush writer (function
-    | `Written -> Lwt.wakeup_later u ()
-    | `Closed -> Lwt.wakeup_later_exn u (Failure "connection closed"));
-  p
-
-let read_body reqd limit =
-  match Ache.Request.body_length (Ache.Request_descriptor.request reqd) with
-  | `Fixed n when Int64.compare n (Int64.of_int limit) > 0 -> Lwt.return (Error `Too_large)
-  | _ ->
-    let body = Ache.Request_descriptor.request_body reqd in
-    let buf = Buffer.create 0 in
-    let (p,u) = Lwt.wait () in
-    let rec on_read bs ~off ~len =
-      if Buffer.length buf + len > limit then begin
-        Ache.Body.Reader.close body;
-        Lwt.wakeup_later u (Error `Too_large)
-      end
-      else begin
-        Buffer.add_string buf (Ache.Bigstring.substring bs ~off ~len);
-        Ache.Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-      end
-    and on_eof () = Lwt.wakeup_later u (Ok (Buffer.contents buf))
-    and on_error () = Lwt.wakeup_later u (Error `Incomplete) in
-    Ache.Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
-    p
-
-let wait_body_deadline = function
-  | None -> Lwt.pause ()
-  | Some t -> Ache_lwt.Timeout.set t; Ache_lwt.Timeout.expired t
-
-let send_reply c reqd req reply =
-  let (code,hdrs,body) = match reply with
-  | `Body (code,hdrs,s) -> code, hdrs, `Body s
-  | `Chunks (code,hdrs,gen) -> code, hdrs, `Chunks gen
   in
-  let body = match req.meth with `HEAD -> `Body "" | _ -> body in
-  let close = c.server.config.single in
-  let hdrs = maybe_allow_cors c hdrs in
-  let size = match body with `Body s -> String.length s | `Chunks _ -> 0 in
-  if c.server.config.access_log_enabled then emit_accesslog !(c.server.config.access_log) code size req;
-  let hdrs = filter_reply_headers hdrs in
+  (* possibly apply encoding *)
+  let (hdrs,body) =
+    (* TODO gzip + chunked? *)
+    match body, code, c.req with
+    | `Body s, `Ok, Ready { encoding; _ } ->
+      let hdrs, s = maybe_gzip encoding hdrs s in
+      hdrs, `Body s
+    | _ -> hdrs, body
+  in
+  let hdrs = match body, c.req with
+  | `Body s, Ready { meth = `HEAD; _ } when s <> "" -> ("Content-Length", string_of_int (String.length s)) :: hdrs
+  | _ -> hdrs
+  in
+  (* do not transfer body for HEAD requests *)
+  let body = match body, c.req with `Chunks _, Ready { meth = `HEAD; _ } -> `Body "" | _ -> body in
+  let close = c.server.config.single || (match c.req with Ready _ -> false | _ -> true) in
+  let response = ache_response ~close code hdrs in
+  if c.server.config.debug then
+    log #info "will answer to %s with %s bytes"
+      (show_peer c)
+      (match body with `Body s -> sprintf "%d" (String.length s) | `Chunks _ -> "...");
   match body with
-  | `Body s ->
-    let (hdrs,s) = match code with `Ok -> maybe_gzip req.encoding hdrs s | _ -> hdrs, s in
-    Ache.Request_descriptor.respond_with_string reqd (ache_response ~close code hdrs) s;
-    Lwt.return_unit
+  | `Body s -> Ache.Request_descriptor.respond_with_string reqd response s; Lwt.return_unit
   | `Chunks gen ->
-    let writer = Ache.Request_descriptor.respond_with_streaming reqd (ache_response ~close code hdrs) in
+    let writer = Ache.Request_descriptor.respond_with_streaming reqd response in
     let push = function
     | "" -> Lwt.return_unit
-    | s -> Ache.Body.Writer.write_string writer s; flush_writer writer
+    | s ->
+      let (flushed,u) = Lwt.wait () in
+      Ache.Body.Writer.write_string writer s;
+      Ache.Body.Writer.flush writer (function
+        | `Written -> Lwt.wakeup_later u ()
+        | `Closed -> Lwt.wakeup_later_exn u (Failure "connection closed"));
+      flushed
     in
     try%lwt
       let%lwt () = gen push in
@@ -1045,118 +1063,62 @@ let handle_request_lwt c req answer =
     log #info "version %u.%u not supported from %s" (fst req.version) (snd req.version) (show_request req) ~structured_pairs:(pairs_of_request req);
     return (`Version_not_supported,[],"HTTP/1.0 is supported")
 
-let handle_request_ache server fd deadline sockaddr answer reqd =
-  let cfg = server.config in
-  let ache_req = Ache.Request_descriptor.request reqd in
-  incr_total server;
-  let req_id = server.total in
-  let client = { fd = Lwt_unix.unix_file_descr fd; req_id; sockaddr; time_conn = Time.get (); server; req = Body_lwt 0 } in
-  Hashtbl.replace server.clients req_id client;
-  let line1 =
-    sprintf "%s %s HTTP/%d.%d"
-      (Ache.Method.to_string ache_req.meth) ache_req.target ache_req.version.major ache_req.version.minor
+let read_body reqd length =
+  let body = Ache.Request_descriptor.request_body reqd in
+  let data = Bytes.create length in
+  let (result,u) = Lwt.wait () in
+  let rec read pos =
+    Ache.Body.Reader.schedule_read body
+      ~on_eof:(fun () -> Lwt.wakeup_later u (Bytes.unsafe_to_string data))
+      ~on_error:(fun () -> Lwt.wakeup_later_exn u End_of_file)
+      ~on_read:(fun buf ~off ~len ->
+        Lwt_bytes.blit_to_bytes buf off data pos len;
+        read (pos + len))
   in
-  let headers = List.map (fun (n,v) -> String.lowercase_ascii n, String.strip v) (Ache.Headers.to_list ache_req.headers) in
-  let process () =
-    let%lwt body =
-      match Ache.Request.body_length ache_req with
-      | `Fixed 0L -> Lwt.return (Ok "")
-      | _ ->
-        Lwt.pick [
-          read_body reqd cfg.max_request_size;
-          (let%lwt () = wait_body_deadline deadline in Lwt.return (Error `Timeout));
-        ]
-    in
-    match body with
-    | Error `Incomplete -> Lwt.return_unit
-    | Error `Too_large ->
-      incr_errors server;
-      log #info "request too large from %s" (show_peer client);
-      respond_empty ~close:true reqd `Request_too_large;
-      Lwt.return_unit
-    | Error `Timeout ->
-      incr_errors server;
-      log #info "body timeout from %s" (show_peer client);
-      begin match cfg.on_recv_timeout with
-      | `Reply_bad_request -> respond_empty ~close:true reqd `Bad_request
-      | `Drop_connection -> drop_connection reqd
-      end;
-      Lwt.return_unit
-    | Ok body ->
-      match make_request_exn ~line1 ~headers ~body client with
-      | exception exn ->
-        incr_errors server;
-        let (http_error,msg) = make_error exn in
-        log #warn "error for %s : %s" (show_peer client) msg;
-        respond_empty ~close:cfg.single reqd http_error;
-        Lwt.return_unit
-      | req ->
-        client.req <- Ready req;
-        Hashtbl.replace server.reqs req.id req;
-        let%lwt reply = (handle_request_lwt client req answer)[%lwt.finally Hashtbl.remove server.reqs req.id; Lwt.return_unit] in
-        match reply with
-        | `No_reply -> drop_connection reqd; Lwt.return_unit
-        | `Body _ | `Chunks _ as reply -> send_reply client reqd req reply
-  in
-  Lwt.async begin fun () ->
-    begin
-      try%lwt process () with exn ->
-        log #warn ~exn "request %s" (show_peer client);
-        Ache.Request_descriptor.report_exn reqd exn;
-        Lwt.return_unit
-    end [%lwt.finally
-      Hashtbl.remove server.clients req_id;
-      if cfg.debug then log #info "finished #%d %s" req_id (show_peer client);
-      Lwt.return_unit
-    ]
-  end
+  read 0;
+  result
 
-let ache_error_handler server sockaddr ?request:_ error start_response =
-  match error, server.config.on_recv_timeout with
+let handle_client_lwt client reqd answer =
+  let cfg = client.server.config in
+  let { Ache.Request.meth; target; version; headers; _ } = Ache.Request_descriptor.request reqd in
+  let words = [ Ache.Method.to_string meth; target; Ache.Version.to_string version ] in
+  let headers = List.map (fun (n,v) -> String.lowercase_ascii n, v) (Ache.Headers.to_list headers) in
+  let content_length = get_content_length headers in
+  (* TODO transfer-encoding *)
+  if List.mem_assoc "transfer-encoding" headers then Exn.fail "Transfer-Encoding not supported";
+  let%lwt data =
+    match content_length with
+    | None | Some 0 -> Lwt.return ""
+    | Some n -> timeout cfg.max_time.body (read_body reqd n)
+  in
+  client.req <- Body_lwt (String.length data);
+  let req = make_request_exn client ~line1:(String.concat " " words) ~words ~headers ~body:data in
+  client.req <- Ready req;
+  Hashtbl.replace client.server.reqs req.id req;
+  (handle_request_lwt client req answer)[%lwt.finally Hashtbl.remove client.server.reqs req.id; Lwt.return_unit; ]
+
+exception Drop_connection
+
+let handle_error_lwt server sockaddr ?request:_ err start_response =
+  let reply () = Ache.Body.Writer.close (start_response Ache.Headers.empty) in
+  let error msg =
+    incr_errors server;
+    log #warn "error for %s : %s" (Nix.show_addr sockaddr) msg
+  in
+  match err, server.config.on_recv_timeout with
   | `Exn Drop_connection, _ -> raise Drop_connection
-  | `Request_timeout, `Drop_connection ->
-    incr_errors server;
-    log #info "dropped %s : head timeout" (Nix.show_addr sockaddr);
-    raise Drop_connection
-  | _ ->
-    incr_errors server;
-    let reason = match error with
-      | `Exn exn -> Exn.str exn
-      | `Bad_request detail -> sprintf "%s (%s)" (Ache.Status.to_string `Bad_request) detail
-      | (`Not_implemented | `Http_version_not_supported | `Uri_too_long | `Bad_gateway
-        | `Internal_server_error | `Request_header_fields_too_large | `Request_timeout as s) ->
-        Ache.Status.to_string s
-    in
-    log #warn "error for %s : %s" (Nix.show_addr sockaddr) reason;
-    Ache.Body.Writer.close (start_response Ache.Headers.empty)
-
-let accept_lwt config fd k =
-  match%lwt Exn_lwt.map (Lwt_unix.accept ~cloexec:true) fd with
-  | `Exn (Unix.Unix_error (Unix.EMFILE,_,_)) ->
-    let pause = 2. in
-    log #error "too many open files, disabling accept for %s" (Time.duration_str pause);
-    Lwt_unix.sleep pause
-  | `Exn (Lwt.Canceled as exn) -> log #info "canceling accept loop"; Lwt.reraise exn
-  | `Exn exn -> log #warn ~exn "accept"; Lwt.return_unit
-  | `Ok (fd,addr) ->
-    let task =
-      try%lwt k (fd,addr)
-      with exn -> log #warn ~exn "accepted (%s)" (Nix.show_addr addr); Lwt.return_unit
-    in
-    if config.single then
-      task
-    else
-    begin
-      Lwt.async (fun () -> task); (* "fork" processing *)
-      Lwt.return_unit
-    end
+  | `Exn _, _ -> reply () (* already logged *)
+  | `Request_timeout, `Drop_connection -> error "head timeout"; raise Drop_connection
+  | `Bad_request msg, _ -> error msg; reply ()
+  | (`Not_implemented | `Http_version_not_supported | `Uri_too_long | `Internal_server_error
+    | `Request_header_fields_too_large | `Request_timeout as status), _ -> error (Ache.Status.to_string status); reply ()
 
 let accept_hook = ref (fun () -> ())
 
 let handle_lwt config fd k =
   let rec loop () =
     !accept_hook ();
-    let%lwt () = accept_lwt config fd k in
+    let%lwt () = Tcp.handle_lwt ~single:config.single fd k in
     let%lwt () = if config.yield then Lwt.pause () else Lwt.return_unit in
     loop ()
   in
@@ -1170,9 +1132,8 @@ let handle_lwt config fd k =
 
 let setup_fd_lwt fd config answer =
   let server = make_server_state (Lwt_unix.unix_file_descr fd (* will not be used *) ) config in
-  let ache_config = { Ache.Config.default with max_header_size = config.max_request_size } in
-  let timeout = if config.max_time.headers > 0. then Some config.max_time.headers else None in
-  let write_timeout = if config.max_time.send > 0. then Some config.max_time.send else None in
+  let ache_config = { Ache.Config.default with read_buffer_size = buffer_size; max_header_size = config.max_request_size } in
+  let positive tm = if tm > 0. then Some tm else None in
   Lwt.ignore_result begin
     while%lwt true do
       let%lwt () = Lwt_unix.sleep @@ Time.minutes 1 in
@@ -1181,28 +1142,53 @@ let setup_fd_lwt fd config answer =
   end;
   handle_lwt config fd begin fun (fd,sockaddr) ->
     match server.active >= config.max_clients with
-    | true ->
-      incr_reject server;
-      if config.debug then log #info "rejected %s" (Nix.show_addr sockaddr);
-      Exn.suppress (Lwt_unix.shutdown fd) Unix.SHUTDOWN_ALL;
-      Lwt_unix.close fd
+    | true -> incr_reject server; if config.debug then log #info "rejected %s" (Nix.show_addr sockaddr); Lwt.return_unit
     | false ->
-      if config.debug then log #info "accepted %s" (Nix.show_addr sockaddr);
-      incr_active server;
-      let deadline = if config.max_time.body > 0. then Some (Ache_lwt.Timeout.create config.max_time.body) else None in
-      begin
-        if config.nodelay then Lwt_unix.setsockopt fd TCP_NODELAY true;
-        Ache_lwt.Server.create_connection_handler ~config:ache_config ~idle_timeout:timeout ~head_timeout:timeout
-          ~body_timeout:None ~write_timeout
-          ~request_handler:(fun sockaddr reqd -> handle_request_ache server fd deadline sockaddr answer reqd)
-          ~error_handler:(ache_error_handler server) fd sockaddr
-      end [%lwt.finally
-        Option.may Ache_lwt.Timeout.stop deadline;
-        decr_active server;
-        match Lwt_unix.state fd with
-        | Lwt_unix.Closed -> Lwt.return_unit
-        | Opened | Aborted _ -> Exn.suppress (Lwt_unix.shutdown fd) Unix.SHUTDOWN_ALL; Lwt_unix.close fd
-      ]
+    if config.nodelay then
+      Lwt_unix.setsockopt fd TCP_NODELAY true;
+    incr_active server;
+    let request_handler _ reqd = Lwt.async @@ fun () ->
+    incr_total server;
+    let req_id = server.total in
+    let error = lazy (incr_errors server) in
+    let client =
+      (* used only in show_socket_error *)
+      { fd = Lwt_unix.unix_file_descr fd; req_id; sockaddr; time_conn=Time.get (); server; req=Body_lwt 0; }
+    in
+    if config.debug then log #info "accepted #%d %s" req_id (Nix.show_addr sockaddr);
+    Hashtbl.replace server.clients req_id client;
+    begin
+      let%lwt reply =
+        try%lwt
+          handle_client_lwt client reqd answer
+        with exn ->
+        !!error;
+        match exn, config.on_recv_timeout with
+        | Lwt_unix.Timeout, `Drop_connection ->
+          log #info ~exn "dropped #%d %s" req_id (show_client client);
+          Lwt.return `No_reply
+        | exn, _ ->
+          let (http_error,msg) = make_error exn in
+          log #warn "error for %s : %s" (show_client client) msg;
+          Lwt.return @@ `Body (http_error,[],"")
+      in
+      match reply with
+      | `No_reply -> Ache.Request_descriptor.report_exn reqd Drop_connection; Lwt.return_unit
+      | `Body _ | `Chunks _ as reply ->
+      begin try%lwt
+        send_reply client reqd reply
+      with exn ->
+        !!error;
+        log #warn ~exn "send_reply %s" (show_client client);
+        Ache.Request_descriptor.report_exn reqd exn;
+        Lwt.return_unit
+      end
+    end [%lwt.finally Hashtbl.remove server.clients req_id; Lwt.return_unit; ]
+    in
+    let timeout = positive config.max_time.headers in
+    (Ache_lwt.Server.create_connection_handler ~config:ache_config
+      ~idle_timeout:timeout ~head_timeout:timeout ~body_timeout:None ~write_timeout:(positive config.max_time.send)
+      ~request_handler ~error_handler:(handle_error_lwt server) fd sockaddr)[%lwt.finally decr_active server; Lwt.return_unit; ]
   end
 
 let setup_lwt config answer =
