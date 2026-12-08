@@ -290,21 +290,22 @@ let live_words () =
 
 let check_timers_bounded ~exchange =
   let requests = 10_000 in
-  let previous = Lwt_engine.get () in
-  Lwt_engine.set ~destroy:false (new Lwt_engine.select);
+  let settled_live_words () =
+    let* () = Lwt_unix.sleep 0.1 in
+    Lwt.return (live_words ())
+  in
   let growth =
-    Fun.protect ~finally:(fun () -> Lwt_engine.set previous) @@ fun () ->
     Lwt_main.run @@ Lwt_unix.with_timeout 60. @@ fun () ->
     with_server @@ fun addr ->
     let live_sleeper = Lwt_unix.sleep 20. in
     exchange addr @@ fun exchange ->
     let rec exchanges n = if n = 0 then Lwt.return_unit else Lwt.bind (exchange ()) (fun () -> exchanges (n - 1)) in
     let* () = exchanges (requests / 10) in
-    let before = live_words () in
+    let* before = settled_live_words () in
     let* () = exchanges requests in
-    let growth = live_words () - before in
+    let* after = settled_live_words () in
     Lwt.cancel live_sleeper;
-    Lwt.return growth
+    Lwt.return (after - before)
   in
   if growth > requests then OUnit2.assert_failure (sprintf "heap grew by %d words over %d requests" growth requests)
 
@@ -342,6 +343,7 @@ let test_close_post_timers_bounded _ =
 
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  Lwt_engine.set (new Lwt_engine.select);
   OUnit2.run_test_tt_main
     OUnit2.(
       "httpev_lwt"
