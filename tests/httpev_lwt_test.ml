@@ -343,7 +343,7 @@ let check_timers_bounded ~exchange =
     let live_sleeper = Lwt_unix.sleep 20. in
     exchange addr @@ fun exchange ->
     let rec exchanges n = if n = 0 then Lwt.return_unit else Lwt.bind (exchange ()) (fun () -> exchanges (n - 1)) in
-    let* () = exchanges (requests / 10) in
+    let* () = exchanges requests in
     let* before = settled_live_words () in
     let* () = exchanges requests in
     let* after = settled_live_words () in
