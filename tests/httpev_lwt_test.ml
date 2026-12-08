@@ -148,6 +148,49 @@ let test_post_over_max_request_size _ =
   assert_response ~status:200 ~body:(body ^ "|a=-") r;
   Lwt.return_unit
 
+let post_chunked ?(coding = "chunked") ?(headers = "") chunks =
+  sprintf "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: %s\r\n%s\r\n%s0\r\n\r\n" coding headers
+    (String.concat "" (List.map (fun s -> sprintf "%x\r\n%s\r\n" (String.length s) s) chunks))
+
+let test_chunked_request _ =
+  run @@ fun () ->
+  with_server @@ fun addr ->
+  with_connection addr @@ fun ic oc ->
+  let request = post_chunked ~headers:"Content-Type: application/x-www-form-urlencoded\r\n" [ "a=1"; "2&b"; "=3" ] in
+  let half = String.length request - 12 in
+  let* () = send oc (String.sub request 0 half) in
+  let* () = Lwt_unix.sleep 0.05 in
+  let* () = send oc (String.sub request half (String.length request - half)) in
+  let* r = read_response ic in
+  assert_response ~status:200 ~body:"a=12&b=3|a=12" r;
+  let* () = send oc (post_chunked []) in
+  let* r = read_response ic in
+  assert_response ~status:200 ~body:"|a=-" r;
+  Lwt.return_unit
+
+let test_chunked_request_limit _ =
+  run @@ fun () ->
+  let exchange chunks =
+    with_server ~config:(fun c -> { c with max_request_size = 1000 }) @@ fun addr ->
+    with_connection addr @@ fun ic oc ->
+    let* () = send oc (post_chunked chunks) in
+    read_response ic
+  in
+  let half = String.make 500 'x' in
+  let* r = exchange [ half; half ] in
+  assert_response ~status:200 ~body:(half ^ half ^ "|a=-") r;
+  let* r = exchange [ half; half; "x" ] in
+  assert_response ~status:413 ~body:"" ~headers:[ "connection", "close" ] r;
+  Lwt.return_unit
+
+let test_chunked_request_rejected _ =
+  run @@ fun () ->
+  let* r = exchange (post_chunked ~coding:"gzip, chunked" [ "a=1" ]) in
+  assert_response ~status:501 ~body:"" ~headers:[ "connection", "close" ] r;
+  let* r = exchange (post_chunked ~headers:"Content-Length: 3\r\n" [ "a=1" ]) in
+  assert_response ~status:400 ~body:"" ~headers:[ "connection", "close" ] r;
+  Lwt.return_unit
+
 let test_reply_status _ =
   run @@ fun () ->
   with_server @@ fun addr ->
@@ -351,6 +394,9 @@ let () =
              "get" >:: test_get;
              "post" >:: test_post;
              "post_over_max_request_size" >:: test_post_over_max_request_size;
+             "chunked_request" >:: test_chunked_request;
+             "chunked_request_limit" >:: test_chunked_request_limit;
+             "chunked_request_rejected" >:: test_chunked_request_rejected;
              "reply_status" >:: test_reply_status;
              "head" >:: test_head;
              "chunked" >:: test_chunked;

@@ -165,7 +165,7 @@ type ('a,'b) result = [ `Ok of 'a | `Error of 'b ]
 
 let space = Pcre2.regexp "[ \t]+"
 
-type reason = Url | Version | Method | Header | RequestLine | Split | Extra | NotAcceptable
+type reason = Url | Version | Method | Header | RequestLine | Split | Extra | NotAcceptable | TooLarge
 exception Parse of reason * string
 let failed reason s =
   let name =
@@ -174,6 +174,7 @@ let failed reason s =
   | RequestLine -> "RequestLine" | Split -> "split" | Header -> "header"
   | Extra -> "Extra"
   | NotAcceptable -> "Not Acceptable"
+  | TooLarge -> "Too Large"
   in
   let s = Stre.shorten 1024 s in
   raise (Parse (reason, sprintf "%s : %S" name s))
@@ -515,6 +516,7 @@ let make_error = function
   | Url | RequestLine | Header | Split | Version | Extra -> `Bad_request
   | Method -> `Not_implemented
   | NotAcceptable -> `Not_acceptable
+  | TooLarge -> `Request_too_large
   in
   error, msg
 | Failure s -> `Bad_request, s
@@ -1078,16 +1080,37 @@ let read_body reqd length =
   read 0;
   result
 
+let read_chunked_body reqd limit =
+  let body = Ache.Request_descriptor.request_body reqd in
+  let data = Buffer.create 4096 in
+  let (result,u) = Lwt.wait () in
+  let rec read () =
+    Ache.Body.Reader.schedule_read body
+      ~on_eof:(fun () -> Lwt.wakeup_later u (Buffer.contents data))
+      ~on_error:(fun () -> Lwt.wakeup_later_exn u End_of_file)
+      ~on_read:(fun buf ~off ~len ->
+        if Buffer.length data + len > limit then begin
+          Ache.Body.Reader.close body;
+          Lwt.wakeup_later_exn u (Parse (TooLarge, sprintf "chunked body larger than max_request_size %s" (Action.bytes_string limit)))
+        end
+        else begin
+          Buffer.add_string data (Ache.Bigstring.substring buf ~off ~len);
+          read ()
+        end)
+  in
+  read ();
+  result
+
 let handle_client_lwt client reqd answer =
   let cfg = client.server.config in
   let { Ache.Request.meth; target; version; headers; _ } = Ache.Request_descriptor.request reqd in
   let words = [ Ache.Method.to_string meth; target; Ache.Version.to_string version ] in
   let headers = List.map (fun (n,v) -> String.lowercase_ascii n, v) (Ache.Headers.to_list headers) in
   let content_length = get_content_length headers in
-  (* TODO transfer-encoding *)
-  if List.mem_assoc "transfer-encoding" headers then Exn.fail "Transfer-Encoding not supported";
   let%lwt data =
     match content_length with
+    | _ when List.mem_assoc "transfer-encoding" headers -> (* ache rejects codings other than chunked *)
+      timeout cfg.max_time.body (read_chunked_body reqd cfg.max_request_size)
     | None | Some 0 -> Lwt.return ""
     | Some n -> timeout cfg.max_time.body (read_body reqd n)
   in
